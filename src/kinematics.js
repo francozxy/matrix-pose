@@ -225,6 +225,10 @@ function solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, 
     rawDx += feetShiftX * (0.95 * moveScale);
   }
 
+  const moveX = config?.moveEnabled !== false;
+  const moveY = config?.moveVerticalEnabled !== false;
+  const moveZ = Boolean(config?.moveDepthEnabled);
+
   const hipRise = baseHipY - midY;
   const feetLift = Math.max(0, baseFootY - lowestFootScreenY);
 
@@ -233,11 +237,8 @@ function solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, 
     rawDy += feetLift * 1.35;
   }
 
-  const moveX = config?.moveEnabled !== false;
-  const moveZ = Boolean(config?.moveDepthEnabled);
-
   const dx = moveX ? applyDeadzone(rawDx, prevFrame?.hipsPos?.[0], 0.0025) : 0;
-  const dy = applyDeadzone(rawDy, prevFrame?.hipsPos?.[1], 0.003);
+  const dy = moveY ? applyDeadzone(rawDy, prevFrame?.hipsPos?.[1], 0.003) : 0;
 
   const sh1 = screenLandmarks[11], sh2 = screenLandmarks[12];
   const hp1 = screenLandmarks[23], hp2 = screenLandmarks[24];
@@ -281,7 +282,7 @@ function solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, 
   return {
     pos: [
       Number.isFinite(dx) ? THREE.MathUtils.clamp(dx, -1.35, 1.35) : 0,
-      Number.isFinite(dy) ? THREE.MathUtils.clamp(dy, -0.35, 0.55) : 0,
+      Number.isFinite(dy) && moveY ? THREE.MathUtils.clamp(dy, -0.35, 0.55) : 0,
       Number.isFinite(dz) ? dz : 0
     ],
     quat: sanitizeQuat(hipsQuat),
@@ -609,7 +610,7 @@ function solveArms(
     } else if (pIndex && pPinky) {
       const handMid = new THREE.Vector3().addVectors(pIndex, pPinky).multiplyScalar(0.5);
       const rawHandVec = new THREE.Vector3().subVectors(handMid, pWr);
-      if (rawHandVec.lengthSq> 0.0001) {
+      if (rawHandVec.lengthSq() > 0.0001) {
         const lowerInv = lowerWorld.clone().invert();
         const handDirLocal = rawHandVec.clone().applyQuaternion(lowerInv).normalize();
         const localHandQuat = new THREE.Quaternion()
@@ -1153,8 +1154,12 @@ export function solvePoseToVRM(worldLandmarks, screenLandmarks, prevFrame, confi
     }
   }
 
+  const allowVertical = config?.moveVerticalEnabled !== false;
   const finalHipsPos = [...hipsData.pos];
-  if (!cutReset && prevFrame && prevFrame.hipsPos) {
+
+  if (!allowVertical) {
+    finalHipsPos[1] = 0;
+  } else if (!cutReset && prevFrame && prevFrame.hipsPos) {
     const relaxLevel = THREE.MathUtils.clamp(config.armStability ?? 0.6, 0, 1);
     for (let i = 0; i < 3; i++) {
       const diff = Math.abs(finalHipsPos[i] - prevFrame.hipsPos[i]);
@@ -1165,6 +1170,10 @@ export function solvePoseToVRM(worldLandmarks, screenLandmarks, prevFrame, confi
 
       finalHipsPos[i] = prevFrame.hipsPos[i] + (finalHipsPos[i] - prevFrame.hipsPos[i]) * posFollow;
     }
+  }
+
+  if (!allowVertical) {
+    finalHipsPos[1] = 0;
   }
 
   const serializedLocal = {};

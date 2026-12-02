@@ -137,6 +137,7 @@ export default function App() {
     highLegBoost: false,
     headLookAtCamera: true,
     moveEnabled: true,
+    moveVerticalEnabled: true,
     moveDepthEnabled: false,
     armStability: 0.6,
     shotCutDetection: false,
@@ -613,6 +614,66 @@ export default function App() {
     setTimeout(() => setCopyFeedback(''), 2500);
   };
 
+  const applyTurnAnticipationToFrames = (lookahead = 5, leadStrength = 0.28) => {
+    if (recordedFrames.length < lookahead + 2) return;
+
+    const updated = recordedFrames.map((f) => ({
+      ...f,
+      hipsPos: [...(f.hipsPos || [0, 0, 0])],
+      rawHipsPos: [...(f.rawHipsPos || f.hipsPos || [0, 0, 0])],
+      localQuats: { ...(f.localQuats || {}) },
+      rawLocalQuats: { ...(f.rawLocalQuats || f.localQuats || {}) },
+      expressions: { ...(f.expressions || { blink: 0, mouthOpen: 0, smile: 0, relaxed: 0 }) }
+    }));
+
+    const turnBones = ['hips', 'spine', 'chest', 'neck', 'head'];
+    let adjustedCount = 0;
+
+    for (let i = 0; i < recordedFrames.length - 1; i++) {
+      const endIdx = Math.min(recordedFrames.length - 1, i + lookahead);
+      let stopIdx = i;
+      for (let k = i + 1; k <= endIdx; k++) {
+        if (recordedFrames[k]?.cut) break;
+        stopIdx = k;
+      }
+      if (stopIdx <= i) continue;
+
+      const currYaw = recordedFrames[i]?.torsoYaw ?? 0;
+      const futureYaw = recordedFrames[stopIdx]?.torsoYaw ?? currYaw;
+      const yawDelta = futureYaw - currYaw;
+
+      if (Math.abs(yawDelta) > 0.14) {
+        const steps = stopIdx - i;
+        const ramp = (1 - (steps - 1) / lookahead) * leadStrength;
+        const clampedLead = THREE.MathUtils.clamp(ramp, 0.05, 0.35);
+
+        turnBones.forEach((bName, boneIdx) => {
+          const weightByBone = [0.65, 0.85, 1.0, 0.75, 0.60][boneIdx] ?? 0.8;
+          const qCurr = new THREE.Quaternion(...(updated[i].localQuats[bName] || [0, 0, 0, 1]));
+          const qFuture = new THREE.Quaternion(...(updated[stopIdx].localQuats[bName] || [0, 0, 0, 1]));
+
+          if (qCurr.dot(qFuture) < 0) {
+            qFuture.set(-qFuture.x, -qFuture.y, -qFuture.z, -qFuture.w);
+          }
+
+          qCurr.slerp(qFuture, clampedLead * weightByBone).normalize();
+          const arr = [qCurr.x, qCurr.y, qCurr.z, qCurr.w];
+          updated[i].localQuats[bName] = arr;
+          updated[i].rawLocalQuats[bName] = arr;
+        });
+        adjustedCount++;
+      }
+    }
+
+    setRecordedFrames(updated);
+    setExportLogs((prev) => [
+      ...prev,
+      `🌀 Anticipación de giro aplicada en ${adjustedCount} tramos (${lookahead} frames de adelanto).`
+    ]);
+    setCopyFeedback('🌀 ¡Anticipación de giro aplicada!');
+    setTimeout(() => setCopyFeedback(''), 2500);
+  };
+
   useEffect(() => {
     let mounted = true;
 
@@ -677,15 +738,12 @@ export default function App() {
                 ? vid.videoWidth / vid.videoHeight
                 : 0.6;
 
-                   let cutThisFrame = false;
-                 if (pendingCutRef.current) {
-                   pendingCutRef.current = false;
-                    cutThisFrame = true;
-                   if (prevPoseRef.current) prevPoseRef.current = { ...prevPoseRef.current, cut: true };
-                     }
-
-
-
+            let cutThisFrame = false;
+            if (pendingCutRef.current) {
+              pendingCutRef.current = false;
+              cutThisFrame = true;
+              if (prevPoseRef.current) prevPoseRef.current = { ...prevPoseRef.current, cut: true };
+            }
 
             const solved = solvePoseToVRM(
               results.poseWorldLandmarks,
@@ -705,6 +763,7 @@ export default function App() {
                 {
                   time: videoTimeMs,
                   cut: cutThisFrame,
+                  torsoYaw: solved.torsoYaw ?? 0,
                   rawHipsPos: solved.hipsPos,
                   rawLocalQuats: solved.localQuats,
                   hipsPos: combinedPose ? combinedPose.hipsPos : solved.hipsPos,
@@ -732,7 +791,7 @@ export default function App() {
   const handleVideoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    if (videoUrl) URL.revokeObjectURL(url);
     const url = URL.createObjectURL(file);
     setVideoUrl(url);
     setRecordedFrames([]);
@@ -769,8 +828,6 @@ export default function App() {
           isProcessingRef.current = true;
           lastProcessTimeRef.current = now;
 
-
-
           if (configRef.current.shotCutDetection && detectShotCut(vid)) {
             pendingCutRef.current = true;
             try { poseInstanceRef.current.reset?.(); } catch (e) {}
@@ -779,7 +836,7 @@ export default function App() {
               setExportLogs((prev) => [...prev, `✂️ Corte detectado en ${vid.currentTime.toFixed(2)}s`]);
             }
           }
-          
+
           try {
             await poseInstanceRef.current.send({ image: vid });
           } catch (e) {
@@ -801,17 +858,12 @@ export default function App() {
     setIsPlayingPreview(false);
 
     if (!isRecording) {
-//lo q yo agrege ...
       lastThumbRef.current = null;
       pendingCutRef.current = false;
-       lastCutTimeRef.current = -10;
-    setCutCount(0);
+      lastCutTimeRef.current = -10;
+      setCutCount(0);
 
-    
       if (!keepOffsetsOnRecord) {
-
-
-      
         boneOffsetsRef.current = {};
         setBoneOffsets({});
         const currentAvatar = vrmListRef.current?.[activeVrmIndexRef.current];
@@ -876,50 +928,43 @@ export default function App() {
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   };
 
+  const detectShotCut = (vid) => {
+    if (!cutCanvasRef.current) {
+      const c = document.createElement('canvas');
+      c.width = 32; c.height = 18;
+      cutCanvasRef.current = c;
+    }
+    const ctx = cutCanvasRef.current.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(vid, 0, 0, 32, 18);
+    const d = ctx.getImageData(0, 0, 32, 18).data;
+    const n = 32 * 18;
+    const luma = new Float32Array(n);
+    const hist = new Float32Array(16);
+    for (let i = 0; i < n; i++) {
+      const l = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
+      luma[i] = l;
+      hist[Math.min(15, (l * 16) | 0)] += 1 / n;
+    }
+    const prev = lastThumbRef.current;
+    lastThumbRef.current = { luma, hist };
+    if (!prev) return false;
 
+    let mad = 0;
+    for (let i = 0; i < n; i++) mad += Math.abs(luma[i] - prev.luma[i]);
+    mad /= n;
+    let hd = 0;
+    for (let i = 0; i < 16; i++) hd += Math.abs(hist[i] - prev.hist[i]) * 0.5;
 
+    const sens = configRef.current.shotCutSensitivity ?? 0.5;
+    const th = 0.38 - 0.28 * sens;
+    const t = vid.currentTime;
+    if (t < lastCutTimeRef.current) lastCutTimeRef.current = -10;
+    if (t - lastCutTimeRef.current < 0.25) return false;
 
-
-const detectShotCut = (vid) => {
-  if (!cutCanvasRef.current) {
-    const c = document.createElement('canvas');
-    c.width = 32; c.height = 18;
-    cutCanvasRef.current = c;
-  }
-  const ctx = cutCanvasRef.current.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(vid, 0, 0, 32, 18);
-  const d = ctx.getImageData(0, 0, 32, 18).data;
-  const n = 32 * 18;
-  const luma = new Float32Array(n);
-  const hist = new Float32Array(16);
-  for (let i = 0; i < n; i++) {
-    const l = (0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]) / 255;
-    luma[i] = l;
-    hist[Math.min(15, (l * 16) | 0)] += 1 / n;
-  }
-  const prev = lastThumbRef.current;
-  lastThumbRef.current = { luma, hist };
-  if (!prev) return false;
-
-  let mad = 0;
-  for (let i = 0; i < n; i++) mad += Math.abs(luma[i] - prev.luma[i]);
-  mad /= n;
-  let hd = 0;
-  for (let i = 0; i < 16; i++) hd += Math.abs(hist[i] - prev.hist[i]) * 0.5;
-
-  const sens = configRef.current.shotCutSensitivity ?? 0.5;
-  const th = 0.38 - 0.28 * sens;
-  const t = vid.currentTime;
-  if (t < lastCutTimeRef.current) lastCutTimeRef.current = -10;
-  if (t - lastCutTimeRef.current < 0.25) return false;
-
-  const isCut = mad > th || (mad > th * 0.7 && hd > 0.25);
-  if (isCut) lastCutTimeRef.current = t;
-  return isCut;
-};
-
-
-  
+    const isCut = mad > th || (mad > th * 0.7 && hd > 0.25);
+    if (isCut) lastCutTimeRef.current = t;
+    return isCut;
+  };
 
   return (
     <div className="mp-container">
@@ -1203,7 +1248,6 @@ const detectShotCut = (vid) => {
             )}
           </div>
 
-
           {/* Checkbox Opcional: Cabeza mira al espectador / cámara */}
           <div
             onClick={() => setConfig((prev) => ({ ...prev, headLookAtCamera: !prev.headLookAtCamera }))}
@@ -1233,11 +1277,6 @@ const detectShotCut = (vid) => {
               {config.headLookAtCamera ? 'ACTIVO' : 'APAGADO'}
             </span>
           </div>
-
-
-
-
-          
 
           {/* Control de Dedos de las Manos (Opcional + Poses Rápidas) */}
           <div style={{ marginTop: '8px', padding: '10px 12px', background: '#141724', borderRadius: '10px', border: '1px solid #2e344d' }}>
@@ -1334,10 +1373,7 @@ const detectShotCut = (vid) => {
             </div>
           </div>
 
-
-          
-
-          {/* Control de Suavizado Anti-Ruido (En vivo + Post-grabación) */}
+          {/* Control de Suavizado Anti-Ruido + Anticipación de Giro */}
           <div style={{ marginTop: '10px', padding: '10px', background: '#141724', borderRadius: '10px', border: '1px solid #2e344d' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', marginBottom: '6px' }}>
               <span style={{ color: '#38bdf8', fontWeight: 700 }}>
@@ -1372,7 +1408,15 @@ const detectShotCut = (vid) => {
                 disabled={recordedFrames.length < 3}
                 onClick={() => applyPostSmoothingToFrames(2)}
               >
-                ✨ Pulir Ruido de Frames Grabados ({recordedFrames.length}f)
+                ✨ Pulir Ruido ({recordedFrames.length}f)
+              </button>
+              <button
+                className="mp-btn"
+                style={{ background: '#8b5cf6', padding: '7px', fontSize: '12px' }}
+                disabled={recordedFrames.length < 7}
+                onClick={() => applyTurnAnticipationToFrames(5, 0.28)}
+              >
+                🌀 Anticipar Giro ({recordedFrames.length}f)
               </button>
             </div>
           </div>
@@ -1455,9 +1499,14 @@ const detectShotCut = (vid) => {
             ↔️ Permitir desplazamiento izquierda/derecha
           </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700, color: '#60a5fa', cursor: 'pointer', marginTop: '6px' }}>
+            <input type="checkbox" checked={config.moveVerticalEnabled !== false}
+              onChange={(e) => setConfig((p) => ({ ...p, moveVerticalEnabled: e.target.checked }))} />
+            ↕️ Permitir movimiento vertical (arriba/abajo)
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700, color: '#60a5fa', cursor: 'pointer', marginTop: '6px' }}>
             <input type="checkbox" checked={Boolean(config.moveDepthEnabled)}
               onChange={(e) => setConfig((p) => ({ ...p, moveDepthEnabled: e.target.checked }))} />
-            ↕️ Permitir adelante/atrás (experimental)
+            🧭 Permitir adelante/atrás (experimental)
           </label>
           <div style={{ marginTop: '8px', fontSize: '11px', color: '#cbd5e1' }}>
             🦾 Estabilidad de brazos: {Math.round((config.armStability ?? 0.6) * 100)}%
@@ -1545,25 +1594,21 @@ const detectShotCut = (vid) => {
             </div>
           </div>
 
-<div style={{ marginTop: '8px', padding: '10px 12px', background: '#141724', borderRadius: '10px', border: '1px solid #2e344d' }}>
-  <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700, color: '#fb923c', cursor: 'pointer' }}>
-    <input type="checkbox" checked={Boolean(config.shotCutDetection)}
-      onChange={(e) => setConfig((p) => ({ ...p, shotCutDetection: e.target.checked }))} />
-    ✂️ Detectar cambios de plano ({cutCount})
-  </label>
-  {config.shotCutDetection && (
-    <div style={{ marginTop: '8px', fontSize: '11px', color: '#cbd5e1' }}>
-      Sensibilidad: {Math.round((config.shotCutSensitivity ?? 0.5) * 100)}%
-      <input type="range" min="0" max="1" step="0.05" value={config.shotCutSensitivity ?? 0.5}
-        onChange={(e) => setConfig((p) => ({ ...p, shotCutSensitivity: parseFloat(e.target.value) }))}
-        style={{ width: '100%', accentColor: '#fb923c' }} />
-    </div>
-  )}
-</div>
-
-
-
-
+          <div style={{ marginTop: '8px', padding: '10px 12px', background: '#141724', borderRadius: '10px', border: '1px solid #2e344d' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', fontWeight: 700, color: '#fb923c', cursor: 'pointer' }}>
+              <input type="checkbox" checked={Boolean(config.shotCutDetection)}
+                onChange={(e) => setConfig((p) => ({ ...p, shotCutDetection: e.target.checked }))} />
+              ✂️ Detectar cambios de plano ({cutCount})
+            </label>
+            {config.shotCutDetection && (
+              <div style={{ marginTop: '8px', fontSize: '11px', color: '#cbd5e1' }}>
+                Sensibilidad: {Math.round((config.shotCutSensitivity ?? 0.5) * 100)}%
+                <input type="range" min="0" max="1" step="0.05" value={config.shotCutSensitivity ?? 0.5}
+                  onChange={(e) => setConfig((p) => ({ ...p, shotCutSensitivity: parseFloat(e.target.value) }))}
+                  style={{ width: '100%', accentColor: '#fb923c' }} />
+              </div>
+            )}
+          </div>
 
           <PosingPanel
             vrmList={vrmList}
