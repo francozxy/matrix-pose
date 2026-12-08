@@ -79,6 +79,115 @@ function loadMediaPipePoseScript() {
   });
 }
 
+function loadLameJsScript() {
+  if (window.lamejs && window.lamejs.Mp3Encoder) return Promise.resolve(window.lamejs);
+  return new Promise((resolve, reject) => {
+    if (document.querySelector('#lamejs-script')) {
+      const check = setInterval(() => {
+        if (window.lamejs && window.lamejs.Mp3Encoder) {
+          clearInterval(check);
+          resolve(window.lamejs);
+        }
+      }, 100);
+      return;
+    }
+    const script = document.createElement('script');
+    script.id = 'lamejs-script';
+    script.src = 'https://cdn.jsdelivr.net/npm/lamejs@1.2.1/lame.min.js';
+    script.crossOrigin = 'anonymous';
+    script.onload = () => resolve(window.lamejs);
+    script.onerror = reject;
+    document.head.appendChild(script);
+  });
+}
+
+function encodeAudioBufferToWavBlob(audioBuffer) {
+  const numChannels = audioBuffer.numberOfChannels;
+  const sampleRate = audioBuffer.sampleRate;
+  const bitDepth = 16;
+  const bytesPerSample = bitDepth / 8;
+  const numSamples = audioBuffer.length;
+  const blockAlign = numChannels * bytesPerSample;
+  const dataSize = numSamples * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeString = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitDepth, true);
+  writeString(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const channelData = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    channelData.push(audioBuffer.getChannelData(ch));
+  }
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    for (let ch = 0; ch < numChannels; ch++) {
+      const sample = THREE.MathUtils.clamp(channelData[ch][i], -1, 1);
+      const intSample = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      view.setInt16(offset, intSample, true);
+      offset += 2;
+    }
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+function floatTo16BitPcm(float32Arr) {
+  const out = new Int16Array(float32Arr.length);
+  for (let i = 0; i < float32Arr.length; i++) {
+    const s = THREE.MathUtils.clamp(float32Arr[i], -1, 1);
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+function encodeAudioBufferToMp3Blob(audioBuffer, lamejs, kbps = 128) {
+  const numChannels = Math.min(2, audioBuffer.numberOfChannels);
+  const sampleRate = audioBuffer.sampleRate;
+  const mp3Encoder = new lamejs.Mp3Encoder(numChannels, sampleRate, kbps);
+  const mp3Data = [];
+
+  const leftPcm = floatTo16BitPcm(audioBuffer.getChannelData(0));
+  const rightPcm = numChannels > 1 ? floatTo16BitPcm(audioBuffer.getChannelData(1)) : leftPcm;
+
+  const blockSize = 1152;
+  for (let i = 0; i < leftPcm.length; i += blockSize) {
+    const leftChunk = leftPcm.subarray(i, i + blockSize);
+    const rightChunk = numChannels > 1 ? rightPcm.subarray(i, i + blockSize) : undefined;
+    const encoded = numChannels > 1
+      ? mp3Encoder.encodeBuffer(leftChunk, rightChunk)
+      : mp3Encoder.encodeBuffer(leftChunk);
+    if (encoded && encoded.length > 0) {
+      mp3Data.push(new Uint8Array(encoded));
+    }
+  }
+
+  const flushed = mp3Encoder.flush();
+  if (flushed && flushed.length > 0) {
+    mp3Data.push(new Uint8Array(flushed));
+  }
+
+  return new Blob(mp3Data, { type: 'audio/mpeg' });
+}
+
 const POSE_CONNECTIONS = [
   [0, 2], [0, 5], [2, 5], [9, 10],
   [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
@@ -90,6 +199,10 @@ const POSE_CONNECTIONS = [
 
 export default function App() {
   const [videoUrl, setVideoUrl] = useState(null);
+  const [videoFileName, setVideoFileName] = useState('video_audio');
+  const [isVideoMuted, setIsVideoMuted] = useState(true);
+  const [isVideoPaused, setIsVideoPaused] = useState(true);
+  const [isExtractingAudio, setIsExtractingAudio] = useState(false);
   const [vrmName, setVrmName] = useState('Ningún Avatar');
   const [isRecording, setIsRecording] = useState(false);
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
@@ -165,6 +278,117 @@ export default function App() {
   useEffect(() => { vrmListRef.current = vrmList; }, [vrmList]);
   useEffect(() => { activeVrmIndexRef.current = activeVrmIndex; }, [activeVrmIndex]);
   useEffect(() => { boneOffsetsRef.current = boneOffsets; }, [boneOffsets]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.muted = isVideoMuted;
+    }
+  }, [isVideoMuted, videoUrl]);
+
+  const toggleVideoMute = () => {
+    setIsVideoMuted((prev) => {
+      const next = !prev;
+      if (videoRef.current) {
+        videoRef.current.muted = next;
+      }
+      return next;
+    });
+  };
+
+  const toggleVideoPause = () => {
+    const vid = videoRef.current;
+    if (!vid || !videoUrl || isPlayingPreview) return;
+
+    if (!vid.paused) {
+      vid.pause();
+      setIsVideoPaused(true);
+      if (isRecRef.current) {
+        isRecRef.current = false;
+        setIsRecording(false);
+        setStatusText(`⏸ Pausado (${recordedFrames.length} frames) — Podés ajustar huesos ahí mismo`);
+      } else {
+        setStatusText(`⏸ Video pausado en ${formatTime(vid.currentTime)}`);
+      }
+    } else {
+      vid.muted = isVideoMuted;
+      vid.play().then(() => {
+        setIsVideoPaused(false);
+        if (isRecording) {
+          isRecRef.current = true;
+          setStatusText('🔴 Reanudando captura de movimiento...');
+        } else {
+          setStatusText('▶️ Reproduciendo video...');
+        }
+      }).catch(() => {});
+    }
+  };
+
+  const decodeVideoAudioBuffer = async () => {
+    if (!videoUrl) throw new Error('No hay video cargado');
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) throw new Error('AudioContext no disponible en este navegador');
+
+    const response = await fetch(videoUrl);
+    const arrayBuffer = await response.arrayBuffer();
+    const audioCtx = new AudioCtx();
+    try {
+      return await audioCtx.decodeAudioData(arrayBuffer);
+    } finally {
+      if (typeof audioCtx.close === 'function') {
+        audioCtx.close().catch(() => {});
+      }
+    }
+  };
+
+  const handleExtractAudio = async (format = 'wav') => {
+    if (!videoUrl || isExtractingAudio) return;
+    setIsExtractingAudio(true);
+    const baseName = (videoFileName || 'video_audio').replace(/\.[^/.]+$/, '');
+
+    try {
+      setExportLogs((prev) => [
+        ...prev.slice(-40),
+        `🎧 Extrayendo pista de audio (${format.toUpperCase()})...`
+      ]);
+
+      const audioBuffer = await decodeVideoAudioBuffer();
+
+      if (format === 'mp3') {
+        try {
+          const lamejs = await loadLameJsScript();
+          const mp3Blob = encodeAudioBufferToMp3Blob(audioBuffer, lamejs, 128);
+          downloadFile(mp3Blob, `${baseName}.mp3`);
+          setExportLogs((prev) => [
+            ...prev.slice(-40),
+            `✅ Audio MP3 exportado: ${baseName}.mp3 (${audioBuffer.duration.toFixed(1)}s)`
+          ]);
+        } catch (mp3Err) {
+          console.warn('No se pudo cargar lamejs para MP3, exportando WAV:', mp3Err);
+          const wavBlob = encodeAudioBufferToWavBlob(audioBuffer);
+          downloadFile(wavBlob, `${baseName}.wav`);
+          setExportLogs((prev) => [
+            ...prev.slice(-40),
+            `⚠️ Sin conexión para codificar MP3; se descargó ${baseName}.wav en su lugar.`
+          ]);
+        }
+      } else {
+        const wavBlob = encodeAudioBufferToWavBlob(audioBuffer);
+        downloadFile(wavBlob, `${baseName}.wav`);
+        setExportLogs((prev) => [
+          ...prev.slice(-40),
+          `✅ Audio WAV exportado: ${baseName}.wav (${audioBuffer.duration.toFixed(1)}s)`
+        ]);
+      }
+    } catch (err) {
+      console.error('Error extrayendo audio:', err);
+      setExportLogs((prev) => [
+        ...prev.slice(-40),
+        `❌ No se pudo extraer audio: ${err?.message || 'el video no tiene pista de audio compatible'}`
+      ]);
+    } finally {
+      setIsExtractingAudio(false);
+    }
+  };
 
   const applyFacialExpressions = (vrm, expressions) => {
     if (!vrm) return;
@@ -261,6 +485,76 @@ export default function App() {
     }
   };
 
+  const saveSingleBoneEditAtCurrentFrame = (boneName, cleanOffset) => {
+    setRecordedFrames((prev) => {
+      if (!prev || prev.length === 0) return prev;
+
+      const currentMs = (videoRef.current?.currentTime ?? videoCurrentTime) * 1000;
+      let targetIdx = 0;
+      let bestDiff = Infinity;
+
+      for (let i = 0; i < prev.length; i++) {
+        const diff = Math.abs((prev[i]?.time ?? i * 33) - currentMs);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          targetIdx = i;
+        }
+      }
+
+      const targetFrame = prev[targetIdx];
+      if (!targetFrame) return prev;
+
+      const currentAvatar = vrmListRef.current?.[activeVrmIndexRef.current];
+      const humanoid = currentAvatar?.vrm?.humanoid;
+
+      const nextFrame = {
+        ...targetFrame,
+        hipsPos: [...(targetFrame.hipsPos || [0, 0, 0])],
+        rawHipsPos: [...(targetFrame.rawHipsPos || targetFrame.hipsPos || [0, 0, 0])],
+        localQuats: { ...(targetFrame.localQuats || {}) },
+        rawLocalQuats: { ...(targetFrame.rawLocalQuats || targetFrame.localQuats || {}) }
+      };
+
+      if (boneName === 'hips') {
+        const baseRawHips = targetFrame.rawHipsPos || targetFrame.hipsPos || [0, 0, 0];
+        nextFrame.hipsPos = [
+          (baseRawHips[0] || 0) + (cleanOffset.px || 0),
+          (baseRawHips[1] || 0) + (cleanOffset.py || 0),
+          (baseRawHips[2] || 0) + (cleanOffset.pz || 0)
+        ];
+      }
+
+      if (humanoid && boneName) {
+        const node = humanoid.getNormalizedBoneNode(boneName);
+        if (node) {
+          const liveQuatArr = node.quaternion.toArray();
+          nextFrame.localQuats[boneName] = liveQuatArr;
+        }
+      } else if (boneName) {
+        const baseQuatArr = targetFrame.rawLocalQuats?.[boneName] || targetFrame.localQuats?.[boneName] || [0, 0, 0, 1];
+        const baseQ = new THREE.Quaternion(...baseQuatArr).normalize();
+        const addEuler = new THREE.Euler(
+          THREE.MathUtils.degToRad(cleanOffset.rx || 0),
+          THREE.MathUtils.degToRad(cleanOffset.ry || 0),
+          THREE.MathUtils.degToRad(cleanOffset.rz || 0),
+          'YXZ'
+        );
+        const editedQ = baseQ.multiply(new THREE.Quaternion().setFromEuler(addEuler)).normalize();
+        nextFrame.localQuats[boneName] = editedQ.toArray();
+      }
+
+      const updated = prev.slice();
+      updated[targetIdx] = nextFrame;
+
+      setExportLogs((logs) => [
+        ...logs.slice(-40),
+        `💾 Guardado puntual en frame #${targetIdx + 1} (${((targetFrame.time ?? 0) / 1000).toFixed(2)}s) -> solo ${boneName}`
+      ]);
+
+      return updated;
+    });
+  };
+
   const getSyncedOffsetsFromDeelia = () => {
     const merged = { ...boneOffsetsRef.current };
     const currentAvatar = vrmListRef.current?.[activeVrmIndexRef.current];
@@ -317,6 +611,7 @@ export default function App() {
     }
 
     applySolvedPose(prevPoseRef.current, updatedOffsets);
+    saveSingleBoneEditAtCurrentFrame(boneName, cleanOffset);
   };
 
   useEffect(() => {
@@ -398,7 +693,10 @@ export default function App() {
 
   const previewExportOnDeelia = () => {
     if (recordedFrames.length === 0 || isPlayingPreview) return;
-    if (videoRef.current) videoRef.current.pause();
+    if (videoRef.current) {
+      videoRef.current.pause();
+      setIsVideoPaused(true);
+    }
     isRecRef.current = false;
     setIsRecording(false);
 
@@ -791,9 +1089,11 @@ export default function App() {
   const handleVideoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (videoUrl) URL.revokeObjectURL(url);
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
     const url = URL.createObjectURL(file);
     setVideoUrl(url);
+    setVideoFileName(file.name);
+    setIsVideoPaused(true);
     setRecordedFrames([]);
     prevPoseRef.current = null;
     isProcessingRef.current = false;
@@ -802,10 +1102,12 @@ export default function App() {
     setTimeout(() => {
       const vid = videoRef.current;
       if (vid && poseInstanceRef.current) {
+        vid.muted = isVideoMuted;
         vid.currentTime = 0.05;
         isProcessingRef.current = false;
         vid.play().then(() => {
           vid.pause();
+          setIsVideoPaused(true);
           poseInstanceRef.current.send({ image: vid });
         }).catch(() => {});
       }
@@ -887,12 +1189,17 @@ export default function App() {
       isRecRef.current = true;
       setIsRecording(true);
 
+      vid.muted = isVideoMuted;
       vid.currentTime = 0;
       const playPromise = vid.play();
       if (playPromise !== undefined) {
-        playPromise.catch((err) => {
+        playPromise.then(() => {
+          setIsVideoPaused(false);
+        }).catch((err) => {
           console.warn('Reintentando play de video:', err);
-          setTimeout(() => vid.play().catch(() => {}), 100);
+          setTimeout(() => {
+            vid.play().then(() => setIsVideoPaused(false)).catch(() => {});
+          }, 100);
         });
       }
       setStatusText('🔴 Capturando movimiento...');
@@ -901,6 +1208,7 @@ export default function App() {
       isProcessingRef.current = false;
       setIsRecording(false);
       vid.pause();
+      setIsVideoPaused(true);
       setExportLogs((prev) => [
         ...prev,
         `⏹ Captura detenida (${recordedFrames.length}f).`
@@ -1097,10 +1405,13 @@ export default function App() {
                 ref={videoRef}
                 src={videoUrl}
                 playsInline
-                muted
+                muted={isVideoMuted}
+                onPlay={() => setIsVideoPaused(false)}
+                onPause={() => setIsVideoPaused(true)}
                 onTimeUpdate={(e) => setVideoCurrentTime(e.target.currentTime)}
                 onLoadedMetadata={(e) => setVideoDuration(e.target.duration)}
                 onEnded={() => {
+                  setIsVideoPaused(true);
                   if (isRecRef.current) toggleRecording();
                 }}
               />
@@ -1141,6 +1452,7 @@ export default function App() {
               <input type="file" accept=".vrm" onChange={handleVRMUpload} style={{ display: 'none' }} />
             </label>
             <button
+              type="button"
               className={`mp-btn ${isRecording ? 'mp-btn-red' : 'mp-btn-green'}`}
               disabled={!videoUrl}
               onClick={toggleRecording}
@@ -1150,16 +1462,43 @@ export default function App() {
           </div>
 
           <div className="mp-btn-row">
+            <button
+              type="button"
+              className="mp-btn"
+              style={{
+                background: isVideoPaused ? '#059669' : '#d97706',
+                padding: '6px 10px',
+                fontSize: '12px'
+              }}
+              disabled={!videoUrl || isPlayingPreview}
+              onClick={toggleVideoPause}
+            >
+              {isVideoPaused ? '▶️ Reanudar' : '⏸ Pausa'}
+            </button>
+            <button
+              type="button"
+              className="mp-btn"
+              style={{
+                background: isVideoMuted ? '#334155' : '#0284c7',
+                border: isVideoMuted ? '1px solid #475569' : '1px solid #38bdf8',
+                padding: '6px 10px',
+                fontSize: '12px'
+              }}
+              onClick={toggleVideoMute}
+            >
+              {isVideoMuted ? '🔇 Mute ON' : '🔊 Audio ON'}
+            </button>
             {[0.25, 0.5, 1.0].map((rate) => (
               <button
                 key={rate}
+                type="button"
                 className="mp-btn"
                 style={{ background: '#262b40', padding: '6px' }}
                 onClick={() => {
                   if (videoRef.current) videoRef.current.playbackRate = rate;
                 }}
               >
-                Velocidad {rate}x
+                {rate}x
               </button>
             ))}
           </div>
@@ -1531,6 +1870,7 @@ export default function App() {
 
             <div className="mp-btn-row">
               <button
+                type="button"
                 className="mp-btn mp-btn-green"
                 disabled={recordedFrames.length === 0}
                 onClick={() => {
@@ -1550,6 +1890,7 @@ export default function App() {
                 ⬇️ .VRMA ({recordedFrames.length}f)
               </button>
               <button
+                type="button"
                 className="mp-btn mp-btn-purple"
                 disabled={recordedFrames.length === 0}
                 onClick={() => {
@@ -1572,6 +1913,28 @@ export default function App() {
 
             <div className="mp-btn-row">
               <button
+                type="button"
+                className="mp-btn mp-btn-blue"
+                style={{ fontSize: '12px', padding: '8px' }}
+                disabled={!videoUrl || isExtractingAudio}
+                onClick={() => handleExtractAudio('wav')}
+              >
+                {isExtractingAudio ? '⏳ Extrayendo...' : '🎵 Audio WAV (Opcional)'}
+              </button>
+              <button
+                type="button"
+                className="mp-btn"
+                style={{ background: '#0f766e', fontSize: '12px', padding: '8px' }}
+                disabled={!videoUrl || isExtractingAudio}
+                onClick={() => handleExtractAudio('mp3')}
+              >
+                {isExtractingAudio ? '⏳ Extrayendo...' : '🎶 Audio MP3 (Opcional)'}
+              </button>
+            </div>
+
+            <div className="mp-btn-row">
+              <button
+                type="button"
                 className="mp-btn mp-btn-amber"
                 style={{ fontSize: '12px', padding: '8px' }}
                 disabled={recordedFrames.length === 0 || isPlayingPreview}
@@ -1584,7 +1947,7 @@ export default function App() {
             <div className="mp-log-box">
               {exportLogs.length === 0 ? (
                 <div style={{ color: '#64748b' }}>
-                  📋 Aquí aparecerán los mensajes paso a paso cuando grabes o presiones exportar (.VRMA / .VMD)...
+                  📋 Aquí aparecerán los mensajes paso a paso cuando grabes o presiones exportar (.VRMA / .VMD / WAV / MP3)...
                 </div>
               ) : (
                 exportLogs.map((line, i) => (

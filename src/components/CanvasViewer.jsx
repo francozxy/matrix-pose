@@ -21,16 +21,21 @@ export default function CanvasViewer({
   const cameraRef = useRef(null);
   const controlsRef = useRef(null);
   const transformControlsRef = useRef(null);
+  const translateControlsRef = useRef(null);
   const boneMarkerGroupRef = useRef(new THREE.Group());
 
-  // Pivote independiente para que el Gizmo nunca colapse la malla del VRM
+  // Pivotes independientes para que el Gizmo nunca colapse la malla del VRM
   const gizmoPivotRef = useRef(new THREE.Object3D());
+  const hipsTranslatePivotRef = useRef(new THREE.Object3D());
   const isDraggingRef = useRef(false);
+  const activeDragModeRef = useRef('rotate'); // 'rotate' | 'translate'
 
   const dragStartRef = useRef({
     startPivotQuatInv: new THREE.Quaternion(),
     startBoneLocalQuat: new THREE.Quaternion(),
-    baseMediaPipeQuatInv: new THREE.Quaternion()
+    baseMediaPipeQuatInv: new THREE.Quaternion(),
+    startPivotPos: new THREE.Vector3(),
+    startHipsOffset: { px: 0, py: 0, pz: 0 }
   });
 
   const propsRef = useRef({
@@ -67,7 +72,6 @@ export default function CanvasViewer({
     'rightUpperLeg', 'rightLowerLeg', 'rightFoot'
   ];
 
-  // Función para enfocar la cámara directamente a la cara o volver al cuerpo entero
   const setCameraView = (viewMode) => {
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
@@ -84,7 +88,7 @@ export default function CanvasViewer({
           activeVrm.humanoid.getNormalizedBoneNode('head');
         if (headNode) {
           headNode.getWorldPosition(headPos);
-          headPos.y += 0.05; // Subir al centro de los ojos/cara
+          headPos.y += 0.05;
         }
       }
       ctrl.target.copy(headPos);
@@ -109,10 +113,8 @@ export default function CanvasViewer({
     const width = container.clientWidth || 300;
     const height = container.clientHeight || 270;
 
-    // near = 0.005 (5mm) para que la cámara JAMÁS corte ni desaparezca la cara al acercarse
     const camera = new THREE.PerspectiveCamera(38, width / height, 0.005, 100);
     camera.position.set(0, 1.05, 2.35);
-    // Habilitar todas las capas para que firstPerson del VRM no oculte la cabeza
     camera.layers.enableAll();
     cameraRef.current = camera;
 
@@ -132,18 +134,35 @@ export default function CanvasViewer({
     controlsRef.current = controls;
 
     const pivot = gizmoPivotRef.current;
+    const hipsMovePivot = hipsTranslatePivotRef.current;
     scene.add(pivot);
+    scene.add(hipsMovePivot);
 
+    // Gizmo de rotación (para todos los huesos, incluido hips)
     const tc = new TransformControls(camera, renderer.domElement);
-    tc.size = 1.25;
+    tc.size = 1.2;
+    tc.setMode('rotate');
     tc.setSpace('local');
     transformControlsRef.current = tc;
 
     const tcHelper = typeof tc.getHelper === 'function' ? tc.getHelper() : tc;
     scene.add(tcHelper);
 
+    // Gizmo de flechas / traslación (solo para hips)
+    const moveTc = new TransformControls(camera, renderer.domElement);
+    moveTc.size = 1.05;
+    moveTc.setMode('translate');
+    moveTc.setSpace('world');
+    translateControlsRef.current = moveTc;
+
+    const moveHelper = typeof moveTc.getHelper === 'function' ? moveTc.getHelper() : moveTc;
+    scene.add(moveHelper);
+
     tc.addEventListener('dragging-changed', (event) => {
       isDraggingRef.current = event.value;
+      if (event.value) {
+        activeDragModeRef.current = 'rotate';
+      }
       if (controlsRef.current) {
         controlsRef.current.enabled = !event.value;
       }
@@ -191,7 +210,7 @@ export default function CanvasViewer({
     });
 
     tc.addEventListener('objectChange', () => {
-      if (!isDraggingRef.current) return;
+      if (!isDraggingRef.current || activeDragModeRef.current !== 'rotate') return;
       const { vrmList: list, activeVrmIndex: idx, selectedBone: sBone, boneOffsets: offsets, onBoneOffsetChange: cb } = propsRef.current;
       const currentAvatar = list?.[idx];
       const activeVrm = currentAvatar?.vrm;
@@ -222,6 +241,59 @@ export default function CanvasViewer({
           rz: Math.round(THREE.MathUtils.radToDeg(euler.z))
         });
       }
+    });
+
+    moveTc.addEventListener('dragging-changed', (event) => {
+      isDraggingRef.current = event.value;
+      if (event.value) {
+        activeDragModeRef.current = 'translate';
+      }
+      if (controlsRef.current) {
+        controlsRef.current.enabled = !event.value;
+      }
+
+      const { boneOffsets: offsets, onBoneOffsetChange: cb } = propsRef.current;
+      const curHipOff = offsets?.hips || {};
+
+      if (event.value) {
+        dragStartRef.current.startPivotPos.copy(hipsMovePivot.position);
+        dragStartRef.current.startHipsOffset = {
+          px: Number(curHipOff.px) || 0,
+          py: Number(curHipOff.py) || 0,
+          pz: Number(curHipOff.pz) || 0
+        };
+      } else if (cb) {
+        const dx = hipsMovePivot.position.x - dragStartRef.current.startPivotPos.x;
+        const dy = hipsMovePivot.position.y - dragStartRef.current.startPivotPos.y;
+        const dz = hipsMovePivot.position.z - dragStartRef.current.startPivotPos.z;
+        const base = dragStartRef.current.startHipsOffset;
+
+        cb('hips', {
+          ...curHipOff,
+          px: Number((base.px + dx).toFixed(4)),
+          py: Number((base.py + dy).toFixed(4)),
+          pz: Number((base.pz + dz).toFixed(4))
+        });
+      }
+    });
+
+    moveTc.addEventListener('objectChange', () => {
+      if (!isDraggingRef.current || activeDragModeRef.current !== 'translate') return;
+      const { boneOffsets: offsets, onBoneOffsetChange: cb } = propsRef.current;
+      if (!cb) return;
+
+      const curHipOff = offsets?.hips || {};
+      const dx = hipsMovePivot.position.x - dragStartRef.current.startPivotPos.x;
+      const dy = hipsMovePivot.position.y - dragStartRef.current.startPivotPos.y;
+      const dz = hipsMovePivot.position.z - dragStartRef.current.startPivotPos.z;
+      const base = dragStartRef.current.startHipsOffset;
+
+      cb('hips', {
+        ...curHipOff,
+        px: Number((base.px + dx).toFixed(4)),
+        py: Number((base.py + dy).toFixed(4)),
+        pz: Number((base.pz + dz).toFixed(4))
+      });
     });
 
     // Crear esferas verdes
@@ -321,12 +393,15 @@ export default function CanvasViewer({
                 marker.material.color.setHex(0xe0af68);
                 marker.scale.setScalar(0.85);
 
-                pivot.position.copy(worldPos);
-
                 if (!isDraggingRef.current) {
+                  pivot.position.copy(worldPos);
                   normNode.getWorldQuaternion(worldQuat);
                   pivot.quaternion.copy(worldQuat);
                   pivot.scale.set(1, 1, 1);
+
+                  if (bName === 'hips') {
+                    hipsMovePivot.position.copy(worldPos);
+                  }
                 }
               } else {
                 marker.material.color.setHex(0x9ece6a);
@@ -335,8 +410,6 @@ export default function CanvasViewer({
             }
           });
 
-          // Si seleccionas un hueso de dedo desde el panel (que no tiene esfera verde para no tapar la mano),
-          // igual colocamos el Gizmo sobre ese dedo:
           if (sBone && !boneList.includes(sBone)) {
             const normNode = activeVrm.humanoid.getNormalizedBoneNode(sBone);
             const rawNode = activeVrm.humanoid.getRawBoneNode
@@ -344,8 +417,8 @@ export default function CanvasViewer({
               : normNode;
             if (rawNode && normNode) {
               rawNode.getWorldPosition(worldPos);
-              pivot.position.copy(worldPos);
               if (!isDraggingRef.current) {
+                pivot.position.copy(worldPos);
                 normNode.getWorldQuaternion(worldQuat);
                 pivot.quaternion.copy(worldQuat);
                 pivot.scale.set(1, 1, 1);
@@ -377,6 +450,8 @@ export default function CanvasViewer({
       resizeObs.disconnect();
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      tc.dispose();
+      moveTc.dispose();
       renderer.dispose();
     };
   }, []);
@@ -399,8 +474,6 @@ export default function CanvasViewer({
         vrmScene.userData.isVRMScene = true;
         vrmScene.visible = true;
 
-        // FORZAR VISIBILIDAD TOTAL DE CARA Y CABEZA AL HACER ZOOM:
-        // Desactiva el Frustum Culling y habilita todas las capas (evita que firstPerson oculte la cara)
         vrmScene.traverse((obj) => {
           obj.frustumCulled = false;
           obj.layers.enableAll();
@@ -416,11 +489,13 @@ export default function CanvasViewer({
     });
   }, [vrmList, activeVrmIndex, poseVersion]);
 
-  // 3. Acoplar el Gizmo solo cuando cambia el hueso seleccionado
+  // 3. Acoplar Gizmo de rotación a cualquier hueso, y Gizmo de flechas SOLO cuando selectedBone === 'hips'
   useEffect(() => {
     const tc = transformControlsRef.current;
+    const moveTc = translateControlsRef.current;
     const pivot = gizmoPivotRef.current;
-    if (!tc || !pivot) return;
+    const hipsMovePivot = hipsTranslatePivotRef.current;
+    if (!tc || !moveTc || !pivot || !hipsMovePivot) return;
 
     const hasAvatar = Boolean(vrmList?.[activeVrmIndex]?.vrm?.humanoid);
     if (gizmoEnabled && selectedBone && hasAvatar) {
@@ -429,9 +504,22 @@ export default function CanvasViewer({
         tc.attach(pivot);
       }
       tc.enabled = true;
+
+      if (selectedBone === 'hips') {
+        moveTc.setMode('translate');
+        if (moveTc.object !== hipsMovePivot) {
+          moveTc.attach(hipsMovePivot);
+        }
+        moveTc.enabled = true;
+      } else {
+        moveTc.detach();
+        moveTc.enabled = false;
+      }
     } else {
       tc.detach();
       tc.enabled = false;
+      moveTc.detach();
+      moveTc.enabled = false;
     }
   }, [selectedBone, gizmoEnabled, gizmoMode, activeVrmIndex, vrmList.length]);
 
@@ -442,7 +530,6 @@ export default function CanvasViewer({
         style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden', touchAction: 'none' }}
       />
 
-      {/* Botones rápidos flotantes para enfocar la cara o volver al cuerpo completo */}
       <div
         style={{
           position: 'absolute',
@@ -462,7 +549,7 @@ export default function CanvasViewer({
             border: '1px solid #f472b6',
             borderRadius: '6px',
             padding: '4px 8px',
-            fontSize: '5px',
+            fontSize: '10px',
             fontWeight: 700,
             cursor: 'pointer'
           }}
@@ -478,7 +565,7 @@ export default function CanvasViewer({
             border: '1px solid #38bdf8',
             borderRadius: '6px',
             padding: '4px 8px',
-            fontSize: '5px',
+            fontSize: '10px',
             fontWeight: 700,
             cursor: 'pointer'
           }}
