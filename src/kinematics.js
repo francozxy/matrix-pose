@@ -52,11 +52,6 @@ const T_POSE_DIRS = {
   rightLowerLeg: new THREE.Vector3(0, -1, 0)
 };
 
-const ARM_SET = new Set([
-  'leftUpperArm', 'leftLowerArm', 'leftHand',
-  'rightUpperArm', 'rightLowerArm', 'rightHand'
-]);
-
 function sanitizeQuat(q) {
   if (
     !q ||
@@ -112,7 +107,7 @@ function applyDeadzone(currentVal, prevVal, threshold = 0.0035) {
   return Math.abs(currentVal - prevVal) < threshold ? prevVal : currentVal;
 }
 
-function applyQuatDeadzone(currQ, prevQArray, minAngleRad = 0.035) {
+function applyQuatDeadzone(currQ, prevQArray, minAngleRad = 0.02) {
   if (!prevQArray) return currQ;
   const prevQ = sanitizeQuat(new THREE.Quaternion(...prevQArray));
   const dot = Math.min(1, Math.abs(currQ.dot(prevQ)));
@@ -145,30 +140,34 @@ function computeReliableYaw(
   prevYaw = 0
 ) {
   const eyeCenter = new THREE.Vector3().addVectors(pLEye, pREye).multiplyScalar(0.5);
-  const faceLookX = (pNose.x - eyeCenter.x) * 2.2 + (pNose.x - shCenter.x) * 0.8;
+  const faceLookX = (pNose.x - eyeCenter.x) * 2.2 + (pNose.x - shCenter.x) * 0.85;
   const kneeCenter = new THREE.Vector3().addVectors(pLKn, pRKn).multiplyScalar(0.5);
   const lowerBodyLeadX = (kneeCenter.x - hipCenter.x) * 0.9;
 
   const shWidth = Math.abs(shDx);
-  const profileRatio = THREE.MathUtils.clamp((0.17 - shWidth) / 0.11, 0, 1);
+  const profileRatio = THREE.MathUtils.clamp((0.20 - shWidth) / 0.13, 0, 1);
 
-  const dir2D = faceLookX + lowerBodyLeadX * 0.5;
-  const sign2D = Math.abs(dir2D) > 0.008 ? Math.sign(dir2D) : 0;
+  const dir2D = faceLookX + lowerBodyLeadX * 0.45;
+  const sign2D = Math.abs(dir2D) > 0.005 ? Math.sign(dir2D) : 0;
 
   if (unlockRotation) {
-    const safeShDx = Math.abs(shDx) < 0.025 ? (shDx >= 0 ? 0.025 : -0.025) : shDx;
-    const zYawUnclamped = -Math.atan2(rawShDz * 1.6, safeShDx);
-    const prevSign = Math.abs(prevYaw) > 0.4 ? -Math.sign(prevYaw) : 0;
-    const turnSign = prevSign !== 0 && shWidth < 0.05 ? prevSign : (sign2D !== 0 ? sign2D : (Math.sign(zYawUnclamped) || 1));
+    const scaledDz = rawShDz * 2.2;
+    const safeShDx = Math.abs(shDx) < 0.035 ? (shDx >= 0 ? 0.035 : -0.035) : shDx;
+    const zYaw = -Math.atan2(scaledDz, safeShDx);
 
-    let fullAngle = Math.abs(zYawUnclamped);
-    if (shDx < -0.01) {
-      fullAngle = Math.max(fullAngle, Math.PI * 0.55 + profileRatio * 1.25);
-    } else {
-      fullAngle = Math.max(fullAngle, profileRatio * 1.55);
+    const turnSign =
+      sign2D !== 0
+        ? sign2D
+        : (Math.sign(zYaw) || (Math.abs(prevYaw) > 0.25 ? Math.sign(prevYaw) : 1));
+
+    let fullAngle = Math.min(Math.abs(zYaw), Math.PI * 0.72);
+
+    if (profileRatio > 0.55 && Math.abs(dir2D) > 0.025) {
+      const backPush = (profileRatio - 0.55) * Math.PI * 0.65;
+      fullAngle = Math.max(fullAngle, backPush);
     }
-    const target = THREE.MathUtils.clamp(turnSign * fullAngle, -Math.PI, Math.PI);
-    return target;
+
+    return THREE.MathUtils.clamp(turnSign * fullAngle, -Math.PI * 0.85, Math.PI * 0.85);
   }
 
   const zYaw = -Math.atan2(rawShDz * 1.3, Math.max(0.06, shWidth * 1.3));
@@ -263,7 +262,7 @@ function solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, 
   const hipDy = pRHip.y - pLHip.y;
 
   const isUnlocked = Boolean(config?.unlockRotation);
-  const rawHipYaw = isUnlocked ? reliableTorsoYaw * 0.92 : reliableTorsoYaw * 0.65;
+  const rawHipYaw = isUnlocked ? reliableTorsoYaw * 0.96 : reliableTorsoYaw * 0.68;
   const maxHipYaw = isUnlocked ? Math.PI : 0.95;
   const clampedHipYaw = THREE.MathUtils.clamp(rawHipYaw, -maxHipYaw, maxHipYaw);
 
@@ -295,7 +294,7 @@ function solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, 
   };
 }
 
-// 2. MÓDULO DE DORSO Y PECHO (Corregido con signo menos para inclinarse hacia adelante)
+// 2. MÓDULO DE DORSO Y PECHO
 function solveSpineAndChest(shCenter, hipCenter, pRSh, pLSh, reliableTorsoYaw, hipsQuat, hipYaw) {
   const spineDir = new THREE.Vector3().subVectors(shCenter, hipCenter);
   const safeSpineY = Math.max(0.08, spineDir.y);
@@ -313,7 +312,7 @@ function solveSpineAndChest(shCenter, hipCenter, pRSh, pLSh, reliableTorsoYaw, h
     0.38
   );
 
-  const maxTwistDiff = 0.75;
+  const maxTwistDiff = 0.85;
   const safeChestYaw = THREE.MathUtils.clamp(
     reliableTorsoYaw,
     hipYaw - maxTwistDiff,
@@ -344,6 +343,7 @@ function solveHead(
 ) {
   const headGain = (config.headSensitivity ?? 1.0) * 0.55;
   const lookAtCamera = config?.headLookAtCamera !== false;
+  const isTurnedAway = Math.abs(wrapPi(reliableTorsoYaw)) > Math.PI * 0.42;
 
   const eyeDx = pREye.x - pLEye.x;
   const eyeDy = pREye.y - pLEye.y;
@@ -363,17 +363,19 @@ function solveHead(
     THREE.MathUtils.clamp((eyeVis - 0.30) / 0.30, 0, 1);
 
   const frontLock = 1 - THREE.MathUtils.smoothstep(Math.abs(faceYawCam), 0.12, 0.38);
-  const worldYawRaw = -faceYawCam * (1 - frontLock * 0.9);
+  const worldYawRaw = isTurnedAway
+    ? reliableTorsoYaw
+    : -faceYawCam * (1 - frontLock * 0.9);
 
   let worldYaw = worldYawRaw;
   if (Number.isFinite(prevHeadYaw)) {
-    worldYaw = prevHeadYaw + wrapPi(worldYawRaw - prevHeadYaw) * 0.40;
+    worldYaw = prevHeadYaw + wrapPi(worldYawRaw - prevHeadYaw) * 0.55;
   }
 
   const chestYaw = new THREE.Euler().setFromQuaternion(chestQuat, 'YXZ').y;
-  const maxLocalYaw = lookAtCamera ? 1.05 : 0.45;
+  const maxLocalYaw = isTurnedAway ? 0.35 : (lookAtCamera ? 1.05 : 0.45);
   const desiredLocal = wrapPi(worldYaw - chestYaw);
-  const gain = lookAtCamera ? 1.0 : 0.6;
+  const gain = isTurnedAway ? 0.5 : (lookAtCamera ? 1.0 : 0.6);
   const localYaw = THREE.MathUtils.clamp(desiredLocal * reliability * gain, -maxLocalYaw, maxLocalYaw);
 
   const frontFactor = Math.max(0.30, Math.cos(faceYawCam));
@@ -393,7 +395,7 @@ function solveHead(
     if (prevHeadQ.dot(headWorld) < 0) {
       headWorld.set(-headWorld.x, -headWorld.y, -headWorld.z, -headWorld.w);
     }
-    headWorld = sanitizeQuat(prevHeadQ.slerp(headWorld, 0.5));
+    headWorld = sanitizeQuat(prevHeadQ.slerp(headWorld, 0.65));
   }
 
   return {
@@ -1005,7 +1007,7 @@ export function solvePoseToVRM(worldLandmarks, screenLandmarks, prevFrame, confi
   const prevYaw = cutReset ? rawTorsoYaw : (prevFrame?.torsoYaw ?? rawTorsoYaw);
   const unwrappedYaw = unwrapAngle(rawTorsoYaw, prevYaw);
   const yawDiff = Math.abs(unwrappedYaw - prevYaw);
-  const yawFollow = THREE.MathUtils.lerp(0.08, 0.35, THREE.MathUtils.smoothstep(yawDiff, 0.03, 0.18));
+  const yawFollow = THREE.MathUtils.lerp(0.38, 0.85, THREE.MathUtils.smoothstep(yawDiff, 0.02, 0.22));
   const reliableTorsoYaw = prevYaw + (unwrappedYaw - prevYaw) * yawFollow;
 
   const hipsData = solveHips(pLHip, pRHip, reliableTorsoYaw, screenLandmarks, mirrorSign, cutReset ? null : prevFrame, config);
@@ -1134,7 +1136,7 @@ export function solvePoseToVRM(worldLandmarks, screenLandmarks, prevFrame, confi
       const relaxLevel = THREE.MathUtils.clamp(config.armStability ?? 0.6, 0, 1);
       const prevQ = sanitizeQuat(new THREE.Quaternion(...prevFrame.localQuats[bone]));
 
-      const deadzoneRad = 0.015 + relaxLevel * 0.030;
+      const deadzoneRad = 0.01 + relaxLevel * 0.02;
       const filteredQ = applyQuatDeadzone(localQuats[bone], prevFrame.localQuats[bone], deadzoneRad);
 
       if (prevQ.dot(filteredQ) < 0) {
@@ -1144,9 +1146,9 @@ export function solvePoseToVRM(worldLandmarks, screenLandmarks, prevFrame, confi
       const ang = 2 * Math.acos(Math.min(1, Math.abs(prevQ.dot(filteredQ))));
       const baseFollow = 1 - (config.smoothing ?? 0.2);
 
-      const motionWeight = THREE.MathUtils.smoothstep(ang, 0.035, 0.22);
-      const calmFollow = THREE.MathUtils.lerp(baseFollow, 0.08, relaxLevel);
-      const activeFollow = Math.max(baseFollow, 0.50 + 0.35 * (1 - relaxLevel));
+      const motionWeight = THREE.MathUtils.smoothstep(ang, 0.03, 0.20);
+      const calmFollow = THREE.MathUtils.lerp(baseFollow, 0.16, relaxLevel);
+      const activeFollow = Math.max(baseFollow, 0.65 + 0.25 * (1 - relaxLevel));
       const follow = THREE.MathUtils.lerp(calmFollow, activeFollow, motionWeight);
 
       prevQ.slerp(filteredQ, follow);

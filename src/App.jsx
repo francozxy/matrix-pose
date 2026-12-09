@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { solvePoseToVRM, BONE_LIST, FINGER_BONE_LIST } from './kinematics';
+import { drawTorsoFacingIndicator } from './poseDebugOverlay.js';
 import { buildVRMABinary, buildVMDBinary, bakeOffsetsIntoFrames } from './exporters';
 import PosingPanel from './components/PosingPanel';
 import CanvasViewer from './components/CanvasViewer';
@@ -1052,6 +1053,13 @@ export default function App() {
             );
             prevPoseRef.current = solved;
 
+            if (ctx) {
+              drawTorsoFacingIndicator(ctx, results.poseLandmarks, solved.torsoYaw, {
+                mirror: Boolean(configRef.current?.mirror),
+                showAngle: true
+              });
+            }
+
             const combinedPose = applySolvedPose(solved);
 
             if (isRecRef.current && videoRef.current) {
@@ -1089,7 +1097,7 @@ export default function App() {
   const handleVideoUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    if (videoUrl) URL.revokeObjectURL(url);
     const url = URL.createObjectURL(file);
     setVideoUrl(url);
     setVideoFileName(file.name);
